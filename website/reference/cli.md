@@ -1,5 +1,24 @@
 # CLI Commands
 
+## MCP-independent fallback
+
+`mempalace-cli` exposes every MCP tool through a one-shot local process. Use it
+when an editor or agent cannot establish its MCP connection; it runs the same
+tool handlers and safety gates without depending on the host integration.
+
+```bash
+mempalace-cli list
+mempalace-cli call status
+mempalace-cli call search --arguments '{"query":"release decision","limit":5}'
+printf '%s' '{"wing":"my-project"}' | \
+  mempalace-cli call list_rooms --arguments-file -
+```
+
+Tool names may include or omit the `mempalace_` prefix. Results are JSON on
+stdout, diagnostics are written to stderr, and MCP errors return a non-zero
+exit status. `--palace`, `--backend`, and `--timeout` are available as global
+options before the subcommand.
+
 All commands accept `--palace <path>` to override the default palace location.
 The top-level command also accepts `--backend <name>` to select a storage
 backend such as `sqlite_exact`, `milvus`, `qdrant`, or `pgvector`.
