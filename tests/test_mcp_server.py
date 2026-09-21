@@ -8051,3 +8051,19 @@ def test_read_tool_does_not_release_or_touch_lease(monkeypatch):
         {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "mempalace_status"}}
     )
     assert released["count"] == 0
+
+
+def test_writer_lease_sticky_by_default_on_http_transport(monkeypatch):
+    """The HTTP/daemon host is the designed long-lived writer; only stdio
+    hosts release per call unless the env opt-in says otherwise."""
+    import types
+
+    from mempalace import mcp_server
+
+    monkeypatch.delenv(mcp_server._MCP_HOLD_WRITER_LEASE_ENV, raising=False)
+    monkeypatch.setattr(mcp_server, "_args", types.SimpleNamespace(transport="http"))
+    assert mcp_server._writer_lease_is_sticky() is True
+    monkeypatch.setattr(mcp_server, "_args", types.SimpleNamespace(transport="stdio"))
+    assert mcp_server._writer_lease_is_sticky() is False
+    monkeypatch.setenv(mcp_server._MCP_HOLD_WRITER_LEASE_ENV, "1")
+    assert mcp_server._writer_lease_is_sticky() is True

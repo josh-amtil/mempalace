@@ -829,6 +829,20 @@ def _lease_gated_tool(tool_name: str) -> bool:
     return tool_name in _MUTATING_TOOLS and tool_name not in _PEER_WRITER_EXEMPT_TOOLS
 
 
+def _writer_lease_is_sticky() -> bool:
+    """True when this host should keep the lease for its lifetime.
+
+    The HTTP/daemon transport is the designed long-lived writer that stdio
+    readers coexist with (see the sqlite_exact read-only open logic), so it
+    keeps the old behaviour by default; stdio hosts release per call unless
+    ``MEMPALACE_MCP_HOLD_WRITER_LEASE`` opts them back in.
+    """
+
+    if _truthy_env(_MCP_HOLD_WRITER_LEASE_ENV):
+        return True
+    return getattr(_args, "transport", "stdio") != "stdio"
+
+
 def _note_mutating_call_start(tool_name: str) -> None:
     """Count a lease-gated call as in flight (HTTP hosts dispatch concurrently)."""
 
@@ -852,7 +866,7 @@ def _release_writer_lease_after_call(tool_name: str) -> None:
         return
     with _mutating_inflight_lock:
         _mutating_inflight = max(0, _mutating_inflight - 1)
-        if _mutating_inflight > 0 or _truthy_env(_MCP_HOLD_WRITER_LEASE_ENV):
+        if _mutating_inflight > 0 or _writer_lease_is_sticky():
             return
         try:
             _release_mcp_writer_lock()
@@ -6522,10 +6536,14 @@ def handle_request(request):
                     "error": {"code": -32602, "message": f"Invalid value for parameter '{key}'"},
                 }
         tool_args.pop("wait_for_previous", None)
+        # Count in flight BEFORE preflight acquires the lease: otherwise a peer
+        # call finishing between our preflight and our increment would see
+        # zero in flight and release the flock out from under this dispatch.
+        _note_mutating_call_start(tool_name)
         preflight_error = _mcp_tool_preflight_refusal(req_id, tool_name)
         if preflight_error is not None:
+            _release_writer_lease_after_call(tool_name)
             return preflight_error
-        _note_mutating_call_start(tool_name)
 
         # 'content' is an accepted alias for diary_write's 'entry' (callers often
         # reuse add_drawer's 'content' name). Map it in here, before dispatch, so a
