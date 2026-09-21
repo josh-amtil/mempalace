@@ -408,6 +408,24 @@ _MCP_WRITER_LOCK_ERROR = ""
 _MCP_WRITER_ATEXIT_REGISTERED = False
 _MCP_ALLOW_PEER_WRITER_ENV = "MEMPALACE_MCP_ALLOW_PEER_WRITER"
 
+# Writer-lease release after each mutating call (fork: lease starvation).
+#
+# Holding the lease for the whole process lifetime is safe but starves every
+# peer: with several long-lived MCP hosts (one per Claude/Codex session) the
+# first one to write owns the palace until it exits, and the others get -32001
+# for hours or days. The stale-HNSW hazard the lifetime lease guards against is
+# a *client handle* hazard, not a lock-duration one: what matters is that a
+# writable PersistentClient never survives past this process's ownership
+# interval. ``_release_mcp_writer_lock`` already closes those handles before
+# dropping the flock, so releasing right after each mutating call keeps the
+# invariant while letting peers promote themselves on their next write.
+#
+# Set MEMPALACE_MCP_HOLD_WRITER_LEASE=1 to restore the lifetime lease (e.g. a
+# dedicated single-writer daemon that wants to skip the reopen cost).
+_MCP_HOLD_WRITER_LEASE_ENV = "MEMPALACE_MCP_HOLD_WRITER_LEASE"
+_mutating_inflight_lock = threading.Lock()
+_mutating_inflight = 0
+
 _MUTATING_TOOLS = frozenset(
     {
         "mempalace_kg_add",
@@ -805,6 +823,41 @@ def _mcp_peer_writer_refusal(req_id, tool_name: str):
             },
         },
     }
+
+
+def _lease_gated_tool(tool_name: str) -> bool:
+    return tool_name in _MUTATING_TOOLS and tool_name not in _PEER_WRITER_EXEMPT_TOOLS
+
+
+def _note_mutating_call_start(tool_name: str) -> None:
+    """Count a lease-gated call as in flight (HTTP hosts dispatch concurrently)."""
+
+    global _mutating_inflight
+    if not _lease_gated_tool(tool_name):
+        return
+    with _mutating_inflight_lock:
+        _mutating_inflight += 1
+
+
+def _release_writer_lease_after_call(tool_name: str) -> None:
+    """Drop the palace lease once the last in-flight mutating call finishes.
+
+    No-op for read tools, when ``MEMPALACE_MCP_HOLD_WRITER_LEASE`` is set, or
+    while another mutating call is still running. The flock is re-acquired
+    on the next mutating call by ``_acquire_mcp_writer_lock``.
+    """
+
+    global _mutating_inflight
+    if not _lease_gated_tool(tool_name):
+        return
+    with _mutating_inflight_lock:
+        _mutating_inflight = max(0, _mutating_inflight - 1)
+        if _mutating_inflight > 0 or _truthy_env(_MCP_HOLD_WRITER_LEASE_ENV):
+            return
+        try:
+            _release_mcp_writer_lock()
+        except Exception:
+            logger.debug("Failed to release writer lease after %s", tool_name, exc_info=True)
 
 
 def _startup_integrity_size_limit_bytes() -> int:
@@ -6472,6 +6525,7 @@ def handle_request(request):
         preflight_error = _mcp_tool_preflight_refusal(req_id, tool_name)
         if preflight_error is not None:
             return preflight_error
+        _note_mutating_call_start(tool_name)
 
         # 'content' is an accepted alias for diary_write's 'entry' (callers often
         # reuse add_drawer's 'content' name). Map it in here, before dispatch, so a
@@ -6529,6 +6583,8 @@ def handle_request(request):
             return _internal_tool_error(req_id, tool_name, e)
         except Exception as exc:
             return _internal_tool_error(req_id, tool_name, exc)
+        finally:
+            _release_writer_lease_after_call(tool_name)
 
     # Notifications (missing id) must never get a response
     if req_id is None:

@@ -7921,3 +7921,133 @@ class TestSearchDateFilters:
         assert "before" in schema["properties"]
         assert schema["properties"]["since"]["type"] == "string"
         assert schema["properties"]["before"]["type"] == "string"
+
+
+def _install_stub_add_drawer(monkeypatch, mcp_server):
+    monkeypatch.setitem(
+        mcp_server.TOOLS,
+        "mempalace_add_drawer",
+        {
+            "description": "test write tool",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "wing": {"type": "string"},
+                    "room": {"type": "string"},
+                    "content": {"type": "string"},
+                },
+            },
+            "handler": lambda **kwargs: {"ok": True},
+        },
+    )
+
+
+def _add_drawer_request(req_id=1):
+    return {
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "method": "tools/call",
+        "params": {
+            "name": "mempalace_add_drawer",
+            "arguments": {"wing": "wing_test", "room": "room_test", "content": "hello"},
+        },
+    }
+
+
+def test_writer_lease_released_after_each_mutating_call(monkeypatch):
+    """Lease starvation fix: the flock must be dropped once a mutating call
+    returns so a peer MCP host can promote itself on its next write."""
+    from mempalace import mcp_server, palace
+
+    events = []
+
+    class _Lock:
+        def __enter__(self):
+            events.append("acquire")
+            return self
+
+        def __exit__(self, *exc):
+            events.append("release")
+            return False
+
+    monkeypatch.delenv(mcp_server._MCP_HOLD_WRITER_LEASE_ENV, raising=False)
+    monkeypatch.delenv(mcp_server._MCP_ALLOW_PEER_WRITER_ENV, raising=False)
+    monkeypatch.setattr(palace, "mine_palace_lock", lambda palace_path: _Lock())
+    monkeypatch.setattr(mcp_server, "_discard_mcp_storage_handles", lambda: None)
+    monkeypatch.setattr(mcp_server, "_MCP_WRITER_LOCK_CM", None)
+    monkeypatch.setattr(mcp_server, "_mutating_inflight", 0)
+    monkeypatch.setattr(mcp_server, "_mcp_read_only_refusal", lambda req_id, name: None)
+    monkeypatch.setattr(mcp_server, "_mcp_sqlite_integrity_refusal", lambda req_id, name: None)
+    monkeypatch.setattr(mcp_server, "_mcp_stale_library_refusal", lambda req_id, name: None)
+    monkeypatch.setattr(mcp_server, "_mcp_diverged_index_refusal", lambda req_id, name: None)
+    _install_stub_add_drawer(monkeypatch, mcp_server)
+
+    first = mcp_server.handle_request(_add_drawer_request(1))
+    assert "result" in first
+    assert mcp_server._MCP_WRITER_LOCK_CM is None
+    assert events == ["acquire", "release"]
+
+    second = mcp_server.handle_request(_add_drawer_request(2))
+    assert "result" in second
+    assert events == ["acquire", "release", "acquire", "release"]
+
+
+def test_writer_lease_held_when_hold_env_set(monkeypatch):
+    from mempalace import mcp_server, palace
+
+    events = []
+
+    class _Lock:
+        def __enter__(self):
+            events.append("acquire")
+            return self
+
+        def __exit__(self, *exc):
+            events.append("release")
+            return False
+
+    monkeypatch.setenv(mcp_server._MCP_HOLD_WRITER_LEASE_ENV, "1")
+    monkeypatch.delenv(mcp_server._MCP_ALLOW_PEER_WRITER_ENV, raising=False)
+    monkeypatch.setattr(palace, "mine_palace_lock", lambda palace_path: _Lock())
+    monkeypatch.setattr(mcp_server, "_discard_mcp_storage_handles", lambda: None)
+    monkeypatch.setattr(mcp_server, "_MCP_WRITER_LOCK_CM", None)
+    monkeypatch.setattr(mcp_server, "_mutating_inflight", 0)
+    monkeypatch.setattr(mcp_server, "_mcp_read_only_refusal", lambda req_id, name: None)
+    monkeypatch.setattr(mcp_server, "_mcp_sqlite_integrity_refusal", lambda req_id, name: None)
+    monkeypatch.setattr(mcp_server, "_mcp_stale_library_refusal", lambda req_id, name: None)
+    monkeypatch.setattr(mcp_server, "_mcp_diverged_index_refusal", lambda req_id, name: None)
+    _install_stub_add_drawer(monkeypatch, mcp_server)
+
+    try:
+        mcp_server.handle_request(_add_drawer_request(1))
+        mcp_server.handle_request(_add_drawer_request(2))
+        assert events == ["acquire"]
+        assert mcp_server._MCP_WRITER_LOCK_CM is not None
+    finally:
+        mcp_server._release_mcp_writer_lock()
+
+
+def test_read_tool_does_not_release_or_touch_lease(monkeypatch):
+    from mempalace import mcp_server
+
+    released = {"count": 0}
+    monkeypatch.setattr(
+        mcp_server, "_release_mcp_writer_lock", lambda: released.__setitem__("count", 1)
+    )
+    monkeypatch.setattr(mcp_server, "_mutating_inflight", 0)
+    monkeypatch.setitem(
+        mcp_server.TOOLS,
+        "mempalace_status",
+        {
+            "description": "read",
+            "input_schema": {"type": "object", "properties": {}},
+            "handler": lambda **kwargs: {"ok": True},
+        },
+    )
+    monkeypatch.setattr(mcp_server, "_mcp_sqlite_integrity_refusal", lambda req_id, name: None)
+    monkeypatch.setattr(mcp_server, "_mcp_stale_library_refusal", lambda req_id, name: None)
+    monkeypatch.setattr(mcp_server, "_mcp_diverged_index_refusal", lambda req_id, name: None)
+    mcp_server.handle_request(
+        {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "mempalace_status"}}
+    )
+    assert released["count"] == 0
